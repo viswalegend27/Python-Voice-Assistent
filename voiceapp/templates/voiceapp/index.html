@@ -1,0 +1,199 @@
+<!doctype html>
+{% load static %}
+<html>
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Voice Assistant</title>
+	<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%230d6efd'/%3E%3Ctext x='32' y='38' font-size='28' text-anchor='middle' fill='white' font-family='Arial'%3EVA%3C/text%3E%3C/svg%3E">
+	<style>
+		body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu;max-width:720px;margin:40px auto;padding:0 16px}
+		.controls{display:flex;gap:12px;margin-bottom:16px}
+		button{padding:10px 14px;border-radius:8px;border:1px solid #ccc;background:#fff;cursor:pointer}
+		button.primary{background:#0d6efd;color:#fff;border-color:#0d6efd}
+		#log{white-space:pre-wrap;background:#f6f8fa;border:1px solid #e1e4e8;border-radius:8px;padding:10px;min-height:120px}
+		.badge{display:inline-block;padding:2px 6px;border-radius:6px;font-size:12px;background:#eef;}
+	</style>
+</head>
+<body>
+	<h2>Voice Assistant</h2>
+	<div class="controls">
+		<button id="start" class="primary">Start</button>
+		<button id="stop">Stop</button>
+		<span id="state" class="badge">idle</span>
+	</div>
+	<audio id=player autoplay></audio>
+	<div id=log></div>
+	<script>
+	(function(){
+		const startBtn = document.getElementById('start');
+		const stopBtn = document.getElementById('stop');
+		const stateEl = document.getElementById('state');
+		const logEl = document.getElementById('log');
+		const player = document.getElementById('player');
+
+		let ws; let mediaStream; let audioCtx; let processor; let source; let isPlaying = false;
+
+		// Log helper that appends a new line element and returns it for optional updates
+		function log(line){
+			const div = document.createElement('div');
+			div.textContent = line;
+			logEl.appendChild(div);
+			logEl.scrollTop = logEl.scrollHeight;
+			return div;
+		}
+		function setState(s){ stateEl.textContent = s; }
+
+		async function start(){
+			if(ws && ws.readyState === WebSocket.OPEN) return;
+			setState('connecting');
+			const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+			// Ensure audio contexts are allowed by user gesture and request mic now
+			try { if (playCtx.state === 'suspended') { await playCtx.resume(); } } catch(e){}
+			await startMic();
+			ws = new WebSocket(`${scheme}://${location.host}/ws/voice/`);
+			ws.binaryType = 'arraybuffer';
+
+			ws.onopen = async () => {
+				setState('connected');
+				log('socket open');
+			};
+			// Coalesce streaming transcription into single updatable lines
+			let assistantBuffer = '';
+			let assistantLineEl = null;
+			let lastMsgWasUser = false;
+			ws.onmessage = (ev) => {
+				if (typeof ev.data === 'string') {
+					try {
+						const msg = JSON.parse(ev.data);
+						if (msg.type === 'status') {
+							log(`[status] ${msg.state}`);
+						}
+						if (msg.type === 'input_transcription') {
+							log(`You: ${msg.text}`);
+							// prepare for a fresh assistant line on next output
+							assistantBuffer = '';
+							assistantLineEl = null;
+							lastMsgWasUser = true;
+						}
+						if (msg.type === 'output_transcription') {
+							if (!assistantLineEl) {
+								assistantLineEl = log('Gemini: ');
+								assistantBuffer = '';
+							}
+							assistantBuffer += msg.text;
+							assistantLineEl.textContent = 'Gemini: ' + assistantBuffer;
+							lastMsgWasUser = false;
+						}
+					} catch {}
+				} else {
+					// audio chunk from server, append to WebAudio
+					playPcm16(ev.data);
+				}
+			};
+			ws.onclose = () => { setState('idle'); log('socket closed'); stopMic(); };
+			ws.onerror = (e) => { log('socket error'); };
+		}
+
+		async function startMic(){
+			mediaStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true }, video:false });
+			audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+			source = audioCtx.createMediaStreamSource(mediaStream);
+			if (!audioCtx.audioWorklet) { console.warn('AudioWorklet not supported, falling back.'); return await startMicFallback(); }
+			try {
+				const workletUrl = "{% static 'voiceapp/mic-worklet.js' %}";
+				await audioCtx.audioWorklet.addModule(workletUrl);
+				processor = new AudioWorkletNode(audioCtx, 'mic-processor', { numberOfInputs: 1, numberOfOutputs: 0, outputChannelCount: [] });
+			} catch (e) {
+				console.warn('Worklet load failed, falling back.', e);
+				return await startMicFallback();
+			}
+			processor.port.onmessage = (e) => {
+				const input = e.data;
+				const inRate = audioCtx.sampleRate;
+				const float16k = resampleTo16k(input, inRate);
+				const pcm = floatTo16BitPCM(float16k);
+				if (!isPlaying && ws && ws.readyState === WebSocket.OPEN) ws.send(pcm);
+			};
+			source.connect(processor);
+			// keep graph alive via muted gain
+			const mute = audioCtx.createGain();
+			mute.gain.value = 0;
+			processor.connect(mute);
+			mute.connect(audioCtx.destination);
+		}
+
+		async function startMicFallback(){
+			// Deprecated fallback but keeps app functional
+			const fallbackCtx = audioCtx;
+			processor = fallbackCtx.createScriptProcessor(2048, 1, 1);
+			processor.onaudioprocess = (e) => {
+				const input = e.inputBuffer.getChannelData(0);
+				const inRate = e.inputBuffer.sampleRate || fallbackCtx.sampleRate;
+				const float16k = resampleTo16k(input, inRate);
+				const pcm = floatTo16BitPCM(float16k);
+				if (!isPlaying && ws && ws.readyState === WebSocket.OPEN) ws.send(pcm);
+			};
+			source.connect(processor);
+			const mute = fallbackCtx.createGain();
+			mute.gain.value = 0;
+			processor.connect(mute);
+			mute.connect(fallbackCtx.destination);
+		}
+
+		function stopMic(){
+			try { processor && processor.disconnect(); } catch {}
+			try { source && source.disconnect(); } catch {}
+			try { audioCtx && audioCtx.close(); } catch {}
+			if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+		}
+
+		function floatTo16BitPCM(float32Array){
+			const out = new Int16Array(float32Array.length);
+			for (let i=0;i<float32Array.length;i++){
+				let s = Math.max(-1, Math.min(1, float32Array[i]));
+				out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+			}
+			return out.buffer;
+		}
+
+		function resampleTo16k(inputFloat32, inRate){
+			const targetRate = 16000;
+			if (!inRate || inRate === targetRate) return inputFloat32;
+			const ratio = inRate / targetRate;
+			const outLen = Math.floor(inputFloat32.length / ratio);
+			const out = new Float32Array(outLen);
+			let pos = 0;
+			for (let i=0; i<outLen; i++){
+				const idx = i * ratio;
+				const i0 = Math.floor(idx);
+				const i1 = Math.min(i0 + 1, inputFloat32.length - 1);
+				const frac = idx - i0;
+				out[i] = inputFloat32[i0] * (1 - frac) + inputFloat32[i1] * frac;
+			}
+			return out;
+		}
+
+		// basic playback using WebAudio (assumes 24kHz PCM16 mono from server)
+		const playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+		function playPcm16(ab){
+			if (playCtx.state === 'suspended') { try { playCtx.resume(); } catch(e){} }
+			const buf = new Int16Array(ab);
+			const floatBuf = new Float32Array(buf.length);
+			for (let i=0;i<buf.length;i++){ floatBuf[i] = Math.max(-1, Math.min(1, buf[i]/0x8000)); }
+			const audioBuffer = playCtx.createBuffer(1, floatBuf.length, 24000);
+			audioBuffer.copyToChannel(floatBuf, 0);
+			const node = playCtx.createBufferSource();
+			node.buffer = audioBuffer;
+			node.connect(playCtx.destination);
+			isPlaying = true;
+			node.start();
+			node.onended = () => { isPlaying = false; };
+		}
+
+		startBtn.onclick = start;
+		stopBtn.onclick = () => { if (ws) ws.close(); };
+	})();
+	</script>
+</body>
+</html>
